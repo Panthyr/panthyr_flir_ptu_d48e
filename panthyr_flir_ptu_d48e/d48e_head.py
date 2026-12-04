@@ -14,11 +14,13 @@ from typing import Dict, List, Union
 
 from .d48e_connections import PTHeadIPConnection
 from .d48e_exceptions import (
+    PTHeadConnectionError,
     PTHeadIncorrectReply,
     PTHeadInvalidTargetPosition,
     PTHeadMoveError,
     PTHeadNotInitialized,
     PTHeadReplyTimeout,
+    PTHeadUncertainState,
 )
 
 
@@ -82,6 +84,7 @@ class PTHead:
     TIMEOUT_RST_AXIS = 15
     TIMEOUT_QUERY = 1
     TIMEOUT_ED = 2
+    SAFE_QUERIES = frozenset({'PP', 'TP', 'PR', 'TR', 'O'})
 
     def __init__(
         self,
@@ -107,6 +110,7 @@ class PTHead:
         self.debug: int = 0
         self.resolution_pan: float = 0
         self.resolution_tilt: float = 0
+        self.uncertain_command: Union[str, None] = None
 
     def initialize(self) -> bool:
         """Initialize the pan/tilt
@@ -116,13 +120,17 @@ class PTHead:
         Returns:
             bool: True if success
         """
+        self.initialized = False
+        self._log.info(
+            'Initializing PTU (axis reset=%s, slipring=%s)',
+            self._do_reset,
+            self.has_slipring,
+        )
         # head needs a bit of time to display
         # welcome message, which we don't want to parse
         time.sleep(0.6)
         # disable host command echo
         self._send_cmd('ED')
-
-        self.initialized = False
 
         for cmd in self._generate_init_cmd():
             self._send_cmd(cmd)
@@ -132,6 +140,7 @@ class PTHead:
 
         self._do_reset = False
         self.initialized = True
+        self._log.info('PTU initialization complete')
 
         return True
 
@@ -238,7 +247,7 @@ class PTHead:
 
         return init_cmds
 
-    def _send_core(self, command: str, timeout: float) -> str:
+    def _send_core(self, command: str, timeout: float, retry_safe: bool = False) -> str:
         """Basic send function
 
         Clean up command, send with timeout, return reply
@@ -252,11 +261,31 @@ class PTHead:
         """
         command = command.upper().strip()
 
+        if self.uncertain_command is not None and not retry_safe:
+            msg = (
+                f'Command {command!r} blocked: outcome of {self.uncertain_command!r} is unknown. '
+                'Check the head before acknowledging the uncertain state.'
+            )
+            self._log.error(msg)
+            raise PTHeadUncertainState(msg)
         try:
+            if retry_safe:
+                return self._conn.send_and_get(command, timeout, retry_safe=True)
             return self._conn.send_and_get(command, timeout)
-        except PTHeadReplyTimeout:
-            self._log.error(f'Timeout (>{timeout}) for command {command}. ')
+        except (PTHeadConnectionError, PTHeadReplyTimeout):
+            if not retry_safe:
+                self.uncertain_command = command
+                self._log.error('PTU command %r outcome unknown; commands blocked', command)
             raise
+
+    def acknowledge_uncertain_state(self) -> None:
+        """Unblock commands after the caller has checked the head's actual state.
+
+        This does not verify position, stop movement, reconnect, or calibrate.
+        """
+        if self.uncertain_command is not None:
+            self._log.warning('Acknowledged uncertain command %r', self.uncertain_command)
+            self.uncertain_command = None
 
     def send_cmd(self, command: str, timeout: Union[float, None] = None) -> None:
         """Sends command, but only if head is initialized
@@ -309,6 +338,8 @@ class PTHead:
             self._check_cmd_reply(reply, expect_limit_err)
         except PTHeadIncorrectReply:
             self._log.exception(f'Incorrect reply "{reply}" for command "{command}"')
+            self.uncertain_command = command.upper().strip()
+            self._log.error('Command outcome may be unknown; further commands are blocked')
             raise
 
     def _check_cmd_reply(self, reply: str, expect_limit_err: bool):
@@ -331,7 +362,8 @@ class PTHead:
 
             reply = re.sub('!T|!P', '', reply)
         if reply != '*':
-            raise PTHeadIncorrectReply
+            msg = f'Unexpected command reply: {reply!r}'
+            raise PTHeadIncorrectReply(msg)
 
     def _get_timeout(self, command: str) -> float:
         """Get timeout for given command
@@ -370,7 +402,9 @@ class PTHead:
         Returns:
             str: stripped reply from head
         """
-        if not self.initialized:
+        if not self.initialized and not (
+            self.uncertain_command is not None and query.upper().strip() in self.SAFE_QUERIES
+        ):
             msg = 'Head is not yet initialized, call initialize function first.'
             raise PTHeadNotInitialized(msg)
         return self._send_query(query)
@@ -388,8 +422,15 @@ class PTHead:
         Returns:
             str: clean reply
         """
-        reply = self._send_core(query, self.TIMEOUT_QUERY)
-        return self._check_query_reply(reply)
+        safe = query.upper().strip() in self.SAFE_QUERIES
+        reply = self._send_core(query, self.TIMEOUT_QUERY, retry_safe=safe)
+        try:
+            return self._check_query_reply(reply)
+        except PTHeadIncorrectReply:
+            self._log.error('Incorrect PTU reply %r for query %r', reply, query)
+            if not safe:
+                self.uncertain_command = query.upper().strip()
+            raise
 
     def _check_query_reply(self, reply: str) -> str:
         """Check reply, raising error if incorrect
@@ -408,7 +449,8 @@ class PTHead:
         if reply.startswith('* '):
             return reply[2:]
         else:
-            raise PTHeadIncorrectReply
+            msg = f'Unexpected query reply: {reply!r}'
+            raise PTHeadIncorrectReply(msg)
 
     def show_parameters(self) -> Dict:
         """Get voltage and temperatures from head
@@ -471,13 +513,31 @@ class PTHead:
             heading (Union[None, float], optional): heading in degs, -180 -> 180 . Default None.
             elevation (Union[None, float], optional): elevation in degs, -30 -> 90. Default None.
         """
+        if not self.initialized:
+            msg = 'Head is not yet initialized, call initialize function first.'
+            raise PTHeadNotInitialized(msg)
+        self._log.debug('Moving PTU to heading=%s elevation=%s', heading, elevation)
         target_pos = self._convert_pos_to_steps(heading, elevation)
         commands = self._generate_move_cmds(target_pos)
 
-        for cmd in commands:
-            self._send_cmd(cmd)
-
-        return self._check_correct_position(target_pos)
+        try:
+            for cmd in commands:
+                self._send_cmd(cmd)
+            return self._check_correct_position(target_pos)
+        except (
+            PTHeadConnectionError,
+            PTHeadReplyTimeout,
+            PTHeadIncorrectReply,
+            PTHeadMoveError,
+            ValueError,
+        ):
+            if self.uncertain_command is None:
+                self.uncertain_command = f'move_pos_deg({heading!r}, {elevation!r})'
+                self._log.error(
+                    'Could not verify PTU movement %s; further commands are blocked',
+                    self.uncertain_command,
+                )
+            raise
 
     def _check_correct_position(self, target_pos: List) -> None:
         """Check if current position matches the intended/target position.
@@ -494,9 +554,9 @@ class PTHead:
         cur_pos = self.current_pos()
         err_msg = 'target {} position is "{}" but current position is "{}"'
         err = []
-        if target_pos[0] and (target_pos[0] != cur_pos[0]):
+        if target_pos[0] is not None and target_pos[0] != cur_pos[0]:
             err.append(err_msg.format('heading', target_pos[0], cur_pos[0]))
-        if target_pos[1] and (target_pos[1] != cur_pos[1]):
+        if target_pos[1] is not None and target_pos[1] != cur_pos[1]:
             err.append(err_msg.format('elevation', target_pos[1], cur_pos[1]))
 
         if err:

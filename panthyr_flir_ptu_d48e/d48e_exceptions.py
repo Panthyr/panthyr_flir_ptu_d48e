@@ -10,10 +10,12 @@ __project_link__ = 'https://waterhypernet.org/equipment/'
 
 __all__ = [
     'PTHeadIncorrectReply',
+    'PTHeadConnectionError',
     'PTHeadNotInitialized',
     'PTHeadReplyTimeout',
     'PTHeadInvalidTargetPosition',
     'PTHeadMoveError',
+    'PTHeadUncertainState',
 ]
 
 
@@ -31,6 +33,10 @@ class PTHeadConnectionError(PTHeadException):
     """Could not connect to head"""
 
     pass
+
+
+class PTHeadUncertainState(PTHeadException):
+    """A previous command's outcome must be checked before further commands."""
 
 
 class PTHeadNotInitialized(PTHeadException):

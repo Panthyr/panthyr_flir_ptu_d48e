@@ -3,261 +3,259 @@
 # Authors: Dieter Vansteenwegen
 # Institution: VLIZ (Vlaams Instituut voor de Zee)
 
-
 __author__ = 'Dieter Vansteenwegen'
 __email__ = 'dieter.vansteenwegen@vliz.be'
 __project__ = 'Panthyr'
 __project_link__ = 'https://waterhypernet.org/equipment/'
 
-import contextlib
 import logging
 import select
 import socket as sckt
+import threading
 import time
+from typing import Optional
 
 from .d48e_exceptions import PTHeadConnectionError, PTHeadReplyTimeout
 
 
 def initialize_logger() -> logging.Logger:
-    """Set up logger
-
-    If the module is ran as a module, name logger accordingly as a sublogger.
-
-    Returns:
-        logging.Logger: logger instance
-    """
+    """Return the module logger."""
     return logging.getLogger(__name__)
 
 
 class PTHeadConnection:
     """Base class for connection to the head."""
 
-    pass
-
 
 class PTHeadIPConnection(PTHeadConnection):
-    """IP communication for the flir PTU-D48.
+    """TCP connection to the FLIR PTU-D48.
 
-    Provides functions to connect to the pan/tilt head over Ethernet
+    A connection is opened at construction and re-established on the next
+    transaction after a failure. Reconnection does not reset or calibrate axes.
     """
 
     PTU_IP = '192.168.100.105'
     PTU_PORT = 4000
     TIMEOUT_SOCKET = 10
+    TIMEOUT_SEND = 3
+    MAX_BUFFER = 65536
 
     def __init__(self, ip: str = PTU_IP, port: int = PTU_PORT, timeout: int = TIMEOUT_SOCKET):
-        """__init__ for class
-
-        Args:
-            ip (str, optional): IP address of p/t head. Defaults to PTU_IP.
-            port (int, optional): socket number. Defaults to PTU_PORT.
-            timeout (int, optional): timeout for socket connection. Defaults to TIMEOUT_SOCKET.
-        """
         self.ip = ip
         self.port = port
         self.timeout = timeout
         self.log = initialize_logger()
+        self.socket: Optional[sckt.socket] = None
+        self._buffer = bytearray()
+        self._first_transaction = True
+        self._lock = threading.RLock()
         self.connect()
 
     def connect(self) -> None:
-        """Set up socket connection."""
-        try:
-            self.socket = sckt.create_connection((self.ip, self.port), self.timeout)
-        except (sckt.timeout, OSError):
-            msg = f'Problem setting up socket for pan/tilt head ({self.ip}:{self.port})'
-            raise PTHeadConnectionError(msg) from None
-        else:
-            self._set_socket_options()
-            self._empty_rcv_socket()
-            self.log.debug('Socket set up.')
+        """Replace the connection without changing the head's calibration."""
+        with self._lock:
+            self.close()
+            self.log.info(
+                'Connecting to PTU at %s:%s (timeout=%ss)',
+                self.ip,
+                self.port,
+                self.timeout,
+            )
+            try:
+                self.socket = sckt.create_connection((self.ip, self.port), self.timeout)
+                self._set_socket_options()
+                self._first_transaction = True
+            except OSError as exc:
+                self.close()
+                self.log.exception(
+                    'Connection or socket setup failed for %s:%s',
+                    self.ip,
+                    self.port,
+                )
+                msg = f'Problem setting up socket for pan/tilt head ({self.ip}:{self.port}): {exc}'
+                raise PTHeadConnectionError(msg) from exc
+            self.log.info('Connected to PTU at %s:%s', self.ip, self.port)
+
+    def close(self) -> None:
+        """Close the socket and discard data belonging to that connection."""
+        with self._lock:
+            sock, self.socket = self.socket, None
+            self._buffer.clear()
+            if sock is not None:
+                self.log.info('Closing PTU connection to %s:%s', self.ip, self.port)
+                sock.close()
 
     def _set_socket_options(self) -> None:
-        """Perform additional configuration on the socket
+        """Disable Nagle and enable TCP keepalive, retaining the existing settings."""
+        sock = self._socket()
+        sock.setsockopt(sckt.IPPROTO_TCP, sckt.TCP_NODELAY, 1)
+        sock.setsockopt(sckt.SOL_SOCKET, sckt.SO_KEEPALIVE, 1)
+        sock.setsockopt(sckt.IPPROTO_TCP, sckt.TCP_KEEPIDLE, 10)
+        sock.setsockopt(sckt.IPPROTO_TCP, sckt.TCP_KEEPINTVL, 10)
+        sock.setblocking(False)
+        self.log.debug('TCP_NODELAY=1 (Nagle disabled), keepalive idle=10s interval=10s')
 
-        Enable Nagle's Algorithm (bundle smaller chunks of data for delivery into one big packet).
-        Nagle should be disabled according to manual, but experiencing much less network stack hangs
-            on the head if enabled...
-        Enables keepalive packets.
-        Starts sending keepalive packets after 10 idle seconds.
-        Send a packet every 10 seconds.
+    def _socket(self) -> sckt.socket:
+        if self.socket is None:
+            msg = 'PTU socket is not connected'
+            raise PTHeadConnectionError(msg)
+        return self.socket
+
+    def send_and_get(
+        self,
+        command: str,
+        timeout: float,
+        is_retry: bool = False,
+        retry_safe: bool = False,
+    ) -> str:
+        """Send a command and read one reply.
+
+        ``retry_safe`` is only for commands known to be read-only. Other
+        commands are never resent after a failure: their outcome may be unknown.
         """
-        if self.socket:
-            self.socket.settimeout(3)
-            # self.socket.setblocking(0)
-            self.socket.setsockopt(
-                sckt.IPPROTO_TCP,
-                sckt.TCP_NODELAY,
-                1,
-            )  # enable Nagle's algorithm (contrary to what manual recommends!)
-            self.socket.setsockopt(
-                sckt.SOL_SOCKET,
-                sckt.SO_KEEPALIVE,
-                1,
-            )
-            self.socket.setsockopt(
-                sckt.IPPROTO_TCP,
-                sckt.TCP_KEEPIDLE,
-                10,
-            )
-            self.socket.setsockopt(
-                sckt.IPPROTO_TCP,
-                sckt.TCP_KEEPINTVL,
-                10,
-            )
+        if timeout <= 0:
+            msg = 'Reply timeout must be positive'
+            raise ValueError(msg)
+        with self._lock:
+            attempts = 2 if retry_safe and not is_retry else 1
+            for attempt in range(1, attempts + 1):
+                try:
+                    if self.socket is None:
+                        self.connect()
+                    self._check_pending()
+                    self.log.debug(
+                        'Sending PTU command %r to %s:%s (attempt %s/%s, reply timeout=%ss)',
+                        command,
+                        self.ip,
+                        self.port,
+                        attempt,
+                        attempts,
+                        timeout,
+                    )
+                    self._send_raw(command)
+                    reply = self._get_reply(timeout)
+                except (PTHeadConnectionError, PTHeadReplyTimeout) as exc:
+                    self.log.warning(
+                        'PTU transaction failed: command=%r endpoint=%s:%s attempt=%s/%s: %s',
+                        command,
+                        self.ip,
+                        self.port,
+                        attempt,
+                        attempts,
+                        exc,
+                        exc_info=True,
+                    )
+                    self.close()
+                    if attempt == attempts:
+                        raise
+                    self.log.info('Reconnecting to retry read-only query %r', command)
+                else:
+                    self.log.debug('PTU reply for %r: %r', command, reply)
+                    return reply
+            msg = 'No transaction attempt was made'
+            raise AssertionError(msg)
 
-    def send_and_get(self, command: str, timeout: float, is_retry: bool = False) -> str:
-        """Send command and check reply.
-
-        The command is sent over the socket connection.
-        Within the timeout window, the socket is read out for the reply.
-        The reply is then checked. Axis errors are ignored if command is an axis reset command.
-        Expected reply is '*'
-
-        If the reply is not correct, a second attempt is made by calling this function again, with
-            is_retry = True.
-
-        Args:
-            command (str): Command to be sent (without <CR>)
-            timeout (float): override default timeout constants,
-                for example for move operations.
-                In seconds.
-            is_retry (bool): set to True if this is the second attempt to send command
-
-        Raises:
-            PTHeadReplyTimeout: if head does not respond with full line within timeout
-            PTHeadIncorrectReply: if the reply is not correct
-
-        Returns:
-            str: reply from head
-        """
-
-        self._empty_rcv_socket()
-        self._send_raw(command)
-
+    def _check_pending(self) -> None:
+        """Allow the initial banner, but reject later unsolicited or leftover data."""
+        sock = self._socket()
+        pending = bytes(self._buffer)
+        self._buffer.clear()
         try:
-            reply = self._get_reply(timeout)
-        except PTHeadReplyTimeout as e:
-            if is_retry:
-                msg: str = f' Retry failed: {str(e)} for command "{command}"'
-                self.log.error(msg)
-                raise
-            else:
-                return self._reset_socket_and_retry(command, e, timeout)
-        else:
-            return reply
-
-    def _reset_socket_and_retry(self, command, e, timeout):
-        self.log.warning(f'Resetting socket and retrying head command {command}, {e}.')
-        self.socket.close()
-        time.sleep(0.5)
-        self.socket = None
-        self.connect()
-        return self.send_and_get(command=command, timeout=timeout, is_retry=True)
-
-    def _empty_rcv_socket(self) -> None:
-        """Empty the receive buffer of the socket."""
-        read_data = ''
-
-        while True:
-            read, _, error = select.select([self.socket], [], [self.socket], 0)
-            if error:
-                self.log.warning(f'Error returned from select for socket: [{error}]')
-            if not read:
-                break
-            try:
-                read_data = self.socket.recv(1024).decode()
-            except TimeoutError:
-                msg = 'Could not read from socket while emptying the rx buffer.'
-                raise PTHeadConnectionError(msg) from None
-            if len(read_data) <= 0:
-                break
-            if 'PAN-TILT' not in read_data:
-                self.log.warning(f'Data left in buffer: [{read_data}]')
+            while True:
+                readable, _, _ = select.select([sock], [], [], 0)
+                if not readable:
+                    break
+                try:
+                    data = sock.recv(4096)
+                except BlockingIOError:
+                    break
+                if not data:
+                    msg = 'PTU closed the connection before command'
+                    raise PTHeadConnectionError(msg)
+                pending += data
+                if len(pending) > self.MAX_BUFFER:
+                    msg = 'Too much unsolicited PTU data before command'
+                    raise PTHeadConnectionError(msg)
+        except OSError as exc:
+            msg = f'Error reading pending PTU data: {exc}'
+            raise PTHeadConnectionError(msg) from exc
+        first_transaction = self._first_transaction
+        self._first_transaction = False
+        if pending and first_transaction:
+            self.log.info('Discarding initial PTU banner or unsolicited data: %r', pending)
+        elif pending:
+            msg = f'Unexpected pending PTU data before command: {pending!r}'
+            raise PTHeadConnectionError(msg)
 
     def _send_raw(self, command: str) -> None:
-        """Send command over socket
+        sock = self._socket()
+        data = (command + '\r').encode()
+        deadline = time.monotonic() + self.TIMEOUT_SEND
+        sent = 0
+        try:
+            while sent < len(data):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    msg = f'Timed out sending command {command!r} ({sent}/{len(data)} bytes sent)'
+                    raise PTHeadConnectionError(msg)
+                _, writable, _ = select.select([], [sock], [], remaining)
+                if not writable:
+                    continue
+                try:
+                    count = sock.send(data[sent:])
+                except BlockingIOError:
+                    continue
+                if not count:
+                    msg = 'PTU closed the connection while sending'
+                    raise PTHeadConnectionError(msg)
+                sent += count
+                self.log.debug('Sent %s/%s bytes for PTU command %r', sent, len(data), command)
+        except OSError as exc:
+            msg = f'Error sending command {command!r} ({sent}/{len(data)} bytes sent): {exc}'
+            raise PTHeadConnectionError(msg) from exc
 
-        <CR> character is added at the end of command, and converted to bytes
-
-        Args:
-            command (str): command to be sent
-        """
-
-        cmd_bytes = f'{command}\r'.encode()
-        msg_len = len(cmd_bytes)
-
-        bytes_sent = 0
-        while bytes_sent < msg_len:
-            _, _, error = select.select([self.socket], [], [], 0.5)
-            if error:
-                err_msg = f'Error checking socket: [{error}]. {self.socket}'
-                raise PTHeadConnectionError(err_msg)
-            try:
-                sent = self.socket.send(cmd_bytes[bytes_sent:])
-            except BrokenPipeError:
-                err_msg = 'Broken pipe error.'
-                raise PTHeadConnectionError(err_msg) from None
-            if sent == 0:
-                err_msg = f'Could not send {cmd_bytes[bytes_sent:]!r}, connection closed.'
-                raise PTHeadConnectionError(err_msg)
-            bytes_sent += sent
-            if bytes_sent < msg_len:
-                self.log.info(
-                    f'Not everything was sent in one operation ({msg_len - bytes_sent} bytes '
-                    f'remaining: {cmd_bytes[bytes_sent:]!r})',
-                )
-
-    def _get_reply(self, timeout: float) -> str:
-        """Get raw reply within timeout.
-
-        Formatting:
-            Replies start and end with <LF> (0xA, dec 10).
-            Successfully executed command:
-                <LF>*<CR><LF>
-            Response to query:
-                <LF>*<REPLY><CR><LF>
-                    example:
-                    <LF>* 23.142857<CR><LF>
-            Errors:
-                <LF>(!<MSG>)*number of errors<CR><LF>
-                    examples:
-                    <LF>! Illegal Command Entered<CR><LF>
-                    <LF>!T!T*<CR><LF>
-
-        Args:
-            timeout (float): reply timeout in seconds
-
-        Raises:
-            PTHeadIPReplyTimeout: full/correct reply not received within timeout
-
-        Returns:
-            str: reply, without leading <LF> or ending <CR><LF>
-        """
-        rx = ''
-        orig_timeout = timeout
-
-        while timeout > 0:
-            # check if there's data in the buffer
-            rx += self._rx_from_socket()
-
-            time.sleep(0.01)
-            with contextlib.suppress(IndexError):
-                if rx[0] == '\n' and rx[-2:] == '\r\n':
-                    return rx[1:-2]
-            timeout -= 0.01
-        err_msg = f'Received [{repr(rx)}] after {orig_timeout}s'
-        raise PTHeadReplyTimeout(err_msg)
-
-    def _rx_from_socket(self) -> str:
-        """Try to read from socket.
-
-        Returns:
-            str: received characters. Empty string if none received.
-        """
-        rx_buffer_readout = ''
-        rx_waiting, _, _ = select.select([self.socket], [], [], 0)
-        while len(rx_waiting) > 0:
-            rx_buffer_readout += self.socket.recv(1).decode()
-            rx_waiting, _, _ = select.select([self.socket], [], [], 0)
-            time.sleep(0.01)
-        return rx_buffer_readout
+    def _get_reply(self, timeout: float) -> str:  # noqa: C901
+        """Read one LF-prefixed, CRLF-terminated reply within a monotonic deadline."""
+        sock = self._socket()
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                if self._buffer and self._buffer[0] != 10:
+                    msg = f'Unexpected PTU reply prefix: {bytes(self._buffer)!r}'
+                    raise PTHeadConnectionError(msg)
+                end = self._buffer.find(b'\r\n', 1)
+                if end >= 0:
+                    reply = bytes(self._buffer[1:end])
+                    del self._buffer[: end + 2]
+                    try:
+                        return reply.decode()
+                    except UnicodeDecodeError as exc:
+                        msg = f'Invalid PTU reply encoding: {reply!r}'
+                        raise PTHeadConnectionError(msg) from exc
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    msg = (
+                        f'No complete PTU reply within {timeout}s; received {bytes(self._buffer)!r}'
+                    )
+                    raise PTHeadReplyTimeout(msg)
+                readable, _, _ = select.select([sock], [], [], remaining)
+                if not readable:
+                    continue
+                try:
+                    data = sock.recv(4096)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    msg = (
+                        'PTU closed the connection while awaiting reply; '
+                        f'received {bytes(self._buffer)!r}'
+                    )
+                    raise PTHeadConnectionError(msg)
+                self._buffer.extend(data)
+                self.log.debug('Received %s PTU bytes: %r', len(data), data)
+                if len(self._buffer) > self.MAX_BUFFER:
+                    msg = 'PTU reply exceeded maximum buffer size'
+                    raise PTHeadConnectionError(msg)
+        except OSError as exc:
+            msg = f'Error receiving PTU reply: {exc}'
+            raise PTHeadConnectionError(msg) from exc
