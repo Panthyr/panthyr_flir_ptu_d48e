@@ -47,6 +47,18 @@ def _arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=40,
         help='Number of moves before parking in measurement profile (default: 40)',
     )
+    parser.add_argument(
+        '--reinit-every',
+        type=int,
+        default=40,
+        help='Re-send init/config commands (no axis reset) every N moves; 0 disables',
+    )
+    parser.add_argument(
+        '--nagle',
+        choices=('off', 'on'),
+        default='off',
+        help="Nagle: 'off' sets TCP_NODELAY (as the worker does), 'on' leaves Nagle enabled",
+    )
     parser.add_argument('--no-slipring', action='store_true', help='Initialize without slipring')
     parser.add_argument('--log-file', default=DEFAULT_LOG, help='Append diagnostics to this file')
     args = parser.parse_args(argv)
@@ -268,8 +280,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # noqa: C901
             _say('Test not started.')
             return 2
         try:
-            connection = PTHeadIPConnection(ip=args.ip, port=args.port)
+            connection = PTHeadIPConnection(
+                ip=args.ip,
+                port=args.port,
+                nodelay=args.nagle == 'off',
+            )
             head = PTHead(connection, do_reset=True, has_slipring=not args.no_slipring)
+            reinit = args.reinit_every or 'never'
+            _say('Nagle: {}; re-init every {} moves.'.format(args.nagle, reinit))
             _say('Initializing and calibrating PTU.')
             head.initialize()
             targets = ((args.pan_a, args.tilt_a), (args.pan_b, args.tilt_b))
@@ -281,6 +299,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # noqa: C901
                 _say('Move {}: heading={} elevation={}'.format(moves + 1, heading, elevation))
                 head.move_pos_deg(heading, elevation)
                 moves += 1
+                if args.reinit_every and moves % args.reinit_every == 0:
+                    _say('Re-sending init/config commands (no axis reset).')
+                    head.initialize()
                 if args.profile == 'measurement' and moves % args.positions_per_cycle == 0:
                     _say('Measurement cycle complete; parking the head.')
                     head.park()

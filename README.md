@@ -125,7 +125,12 @@ python -m panthyr_flir_ptu_d48e.endurance --ip 192.168.100.105 \
 ```
 
 The two alternating targets remain configurable with the pan/tilt options
-above. The interval is a delay after each move (and after parking when a
+above. `--reinit-every N` re-sends the init/config commands (limits, speeds,
+acceleration, power modes; no axis reset) every N moves (default 40, 0 disables), and `--nagle on|off`
+selects whether Nagle is left enabled (`on`) or disabled via TCP_NODELAY
+(`off`). The default is `off`, matching the worker. FLIR's PuTTY guidance is to clear
+"Disable Nagle's algorithm", so try `--nagle on` in a second run.
+Change one at a time between runs. The interval is a delay after each move (and after parking when a
 cycle ends), not a precise cycle duration. Check that the park position and
 the entire route to it are safe before starting.
 

@@ -40,10 +40,17 @@ class PTHeadIPConnection(PTHeadConnection):
     TIMEOUT_SEND = 3
     MAX_BUFFER = 65536
 
-    def __init__(self, ip: str = PTU_IP, port: int = PTU_PORT, timeout: int = TIMEOUT_SOCKET):
+    def __init__(
+        self,
+        ip: str = PTU_IP,
+        port: int = PTU_PORT,
+        timeout: int = TIMEOUT_SOCKET,
+        nodelay: bool = True,
+    ):
         self.ip = ip
         self.port = port
         self.timeout = timeout
+        self.nodelay = nodelay
         self.log = initialize_logger()
         self.socket: Optional[sckt.socket] = None
         self._buffer = bytearray()
@@ -88,12 +95,16 @@ class PTHeadIPConnection(PTHeadConnection):
     def _set_socket_options(self) -> None:
         """Disable Nagle and enable TCP keepalive, retaining the existing settings."""
         sock = self._socket()
-        sock.setsockopt(sckt.IPPROTO_TCP, sckt.TCP_NODELAY, 1)
+        sock.setsockopt(sckt.IPPROTO_TCP, sckt.TCP_NODELAY, 1 if self.nodelay else 0)
         sock.setsockopt(sckt.SOL_SOCKET, sckt.SO_KEEPALIVE, 1)
         sock.setsockopt(sckt.IPPROTO_TCP, sckt.TCP_KEEPIDLE, 10)
         sock.setsockopt(sckt.IPPROTO_TCP, sckt.TCP_KEEPINTVL, 10)
         sock.setblocking(False)
-        self.log.debug('TCP_NODELAY=1 (Nagle disabled), keepalive idle=10s interval=10s')
+        self.log.debug(
+            'TCP_NODELAY=%d (Nagle %s), keepalive idle=10s interval=10s',
+            self.nodelay,
+            'disabled' if self.nodelay else 'enabled',
+        )
 
     def _socket(self) -> sckt.socket:
         if self.socket is None:
