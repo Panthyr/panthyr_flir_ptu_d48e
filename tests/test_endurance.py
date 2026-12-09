@@ -98,6 +98,64 @@ class EnduranceTests(unittest.TestCase):
         connect.assert_called_once()
         network_checks.assert_called_once()
 
+    def test_measurement_profile_queries_vitals_and_parks_each_cycle(self):
+        terminal = Mock()
+        terminal.isatty.return_value = True
+        connection = Mock()
+        head = Mock()
+        head.uncertain_command = None
+        head.show_parameters.side_effect = [
+            {'voltage': 12.5},
+            {'voltage': 12.4},
+            PTHeadConnectionError('offline'),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / 'ptu.log'
+            args = ['--profile', 'measurement', '--positions-per-cycle', '2']
+            args.extend(['--log-file', str(log_path)])
+            with patch.object(endurance.sys, 'stdin', terminal), patch(
+                'builtins.input',
+                side_effect=['START', 'q'],
+            ), patch.object(
+                endurance,
+                'PTHeadIPConnection',
+                return_value=connection,
+            ), patch.object(
+                endurance,
+                'PTHead',
+                return_value=head,
+            ), patch.object(
+                endurance,
+                '_network_checks',
+            ), patch.object(
+                endurance,
+                '_tcp_check',
+            ), patch.object(
+                endurance,
+                '_run_check',
+            ), patch.object(
+                endurance.time,
+                'sleep',
+            ), contextlib.redirect_stdout(io.StringIO()):
+                result = endurance.main(args)
+            log = log_path.read_text(encoding='utf-8')
+        self.assertEqual(result, 1)
+        self.assertEqual(
+            head.method_calls,
+            [
+                call.initialize(),
+                call.show_parameters(),
+                call.move_pos_deg(-90, -60),
+                call.show_parameters(),
+                call.move_pos_deg(90, 0),
+                call.park(),
+                call.show_parameters(),
+            ],
+        )
+        self.assertIn('12.5', log)
+        self.assertIn('12.4', log)
+        self.assertIn('PTU test failed after 2 completed moves', log)
+
     def test_cancel_or_missing_terminal_never_connects(self):
         terminal = Mock()
         terminal.isatty.return_value = True
@@ -159,6 +217,7 @@ class EnduranceTests(unittest.TestCase):
         for args in (
             ['--tilt-a', '31'],
             ['--interval', 'nan'],
+            ['--positions-per-cycle', '0'],
             ['--ip', '--help'],
             ['--ip', 'not-an-ip'],
         ):

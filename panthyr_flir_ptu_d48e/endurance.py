@@ -35,6 +35,18 @@ def _arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument('--tilt-a', type=float, default=-60, help='First elevation in degrees')
     parser.add_argument('--pan-b', type=float, default=90, help='Second heading in degrees')
     parser.add_argument('--tilt-b', type=float, default=0, help='Second elevation in degrees')
+    parser.add_argument(
+        '--profile',
+        choices=('endurance', 'measurement'),
+        default='endurance',
+        help='Measurement profile queries vitals before moves and parks after each cycle',
+    )
+    parser.add_argument(
+        '--positions-per-cycle',
+        type=int,
+        default=40,
+        help='Number of moves before parking in measurement profile (default: 40)',
+    )
     parser.add_argument('--no-slipring', action='store_true', help='Initialize without slipring')
     parser.add_argument('--log-file', default=DEFAULT_LOG, help='Append diagnostics to this file')
     args = parser.parse_args(argv)
@@ -46,6 +58,8 @@ def _arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         parser.error('--port must be between 1 and 65535')
     if not math.isfinite(args.interval) or args.interval <= 0:
         parser.error('--interval must be a positive finite number')
+    if args.positions_per_cycle <= 0:
+        parser.error('--positions-per-cycle must be positive')
     for name in ('pan_a', 'pan_b'):
         if not math.isfinite(getattr(args, name)) or not -180 <= getattr(args, name) <= 180:
             parser.error('--{} must be between -180 and 180 degrees'.format(name.replace('_', '-')))
@@ -233,6 +247,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # noqa: C901
                 args.tilt_b,
             ),
         )
+        if args.profile == 'measurement':
+            _say(
+                'Measurement profile: query voltage/temperatures before every move; '
+                'park after every {} moves. Power remains on; no instruments are operated.'.format(
+                    args.positions_per_cycle,
+                ),
+            )
         _say(
             'Calibration and movements can move both axes. Ensure the entire path is clear. '
             'Power the head separately before starting. This program does not control power. '
@@ -254,12 +275,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # noqa: C901
             targets = ((args.pan_a, args.tilt_a), (args.pan_b, args.tilt_b))
             while True:
                 heading, elevation = targets[moves % 2]
+                if args.profile == 'measurement':
+                    _say('Querying head voltage and temperatures before move {}.'.format(moves + 1))
+                    _say('Head parameters: {}'.format(head.show_parameters()))
                 _say('Move {}: heading={} elevation={}'.format(moves + 1, heading, elevation))
                 head.move_pos_deg(heading, elevation)
                 moves += 1
+                if args.profile == 'measurement' and moves % args.positions_per_cycle == 0:
+                    _say('Measurement cycle complete; parking the head.')
+                    head.park()
+                    _say('Head parked; next cycle will start after the interval.')
                 _say('Move {} completed; waiting {}s.'.format(moves, args.interval))
                 time.sleep(args.interval)
-        except (PTHeadException, ValueError) as exc:
+        except (PTHeadException, ValueError, IndexError) as exc:
             LOG.exception('PTU test failed after %s completed moves', moves)
             if head is not None:
                 LOG.error('PTU uncertain command: %r', head.uncertain_command)

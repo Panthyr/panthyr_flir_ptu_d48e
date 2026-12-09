@@ -110,3 +110,29 @@ Pressing Ctrl+C exits the program but **does not halt the head**: a motion or
 calibration already in progress may continue. Follow your rig's independent
 safety procedure. Position query results alone do not prove motion has stopped
 or calibration is valid.
+
+### Measurement-like profile
+
+The continuous endurance test does not reproduce all worker behavior. The
+optional measurement profile queries head voltage and temperatures (`O`)
+before each move, and parks at `(0, -85)` after 40 moves, as the worker does
+after a measurement. It then starts another cycle with the head still powered.
+For example:
+
+```bash
+python -m panthyr_flir_ptu_d48e.endurance --ip 192.168.100.105 \
+  --profile measurement --positions-per-cycle 40 --interval 20
+```
+
+The two alternating targets remain configurable with the pan/tilt options
+above. The interval is a delay after each move (and after parking when a
+cycle ends), not a precise cycle duration. Check that the park position and
+the entire route to it are safe before starting.
+
+This is **not** a full worker simulation: it calibrates only once, does not
+power-cycle the head or other devices, exercise serial sensors/camera, use the
+real measurement protocol, or recreate the worker's timing and network load.
+`O` values are point-in-time head readings and cannot rule out brief voltage
+dips. Compare a run with the normal sensors powered and one without, changing
+one factor at a time; operate their power separately. Keep the same head,
+cabling and driver version where possible.
