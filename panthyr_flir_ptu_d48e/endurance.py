@@ -4,6 +4,7 @@ import argparse
 import ipaddress
 import logging
 import math
+import os
 import platform
 import socket
 import subprocess
@@ -12,6 +13,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Sequence
+
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except ImportError:
+    ZoneInfo = None
+    ZoneInfoNotFoundError = KeyError
 
 from .d48e_connections import PTHeadIPConnection
 from .d48e_exceptions import PTHeadException
@@ -22,6 +29,52 @@ DEFAULT_LOG = '/home/panthyr/data/logs/dying_head_logs.log'
 DEFAULT_IP = PTHeadIPConnection.PTU_IP
 DEFAULT_PORT = PTHeadIPConnection.PTU_PORT
 POSITION_QUERY_TIMEOUT = PTHead.TIMEOUT_QUERY
+
+
+class ScheduleError(Exception):
+    """The Brussels time zone is unavailable."""
+
+
+def _brussels_now() -> datetime:
+    if ZoneInfo is not None:
+        try:
+            return datetime.now(ZoneInfo('Europe/Brussels'))
+        except ZoneInfoNotFoundError as exc:
+            msg = 'Europe/Brussels time zone data is unavailable'
+            raise ScheduleError(msg) from exc
+    zone_file = Path('/usr/share/zoneinfo/Europe/Brussels')
+    tzset = getattr(time, 'tzset', None)
+    if tzset is None or not zone_file.is_file():
+        msg = 'Europe/Brussels time zone data or tzset is unavailable'
+        raise ScheduleError(msg)
+    old_tz = os.environ.get('TZ')
+    try:
+        os.environ['TZ'] = 'Europe/Brussels'
+        tzset()
+        return datetime.now().astimezone()  # noqa: DTZ005
+    finally:
+        if old_tz is None:
+            os.environ.pop('TZ', None)
+        else:
+            os.environ['TZ'] = old_tz
+        tzset()
+
+
+def _wait_for_night() -> None:
+    waiting = False
+    while True:
+        now = _brussels_now()
+        if now.hour >= 18 or now.hour < 8:
+            if waiting:
+                _say('Night window open (Brussels time: {}); resuming.'.format(now.isoformat()))
+            return
+        if not waiting:
+            _say(
+                'Daytime pause (Brussels time: {}); waiting until 18:00. '
+                'No halt or power-cycle is sent.'.format(now.isoformat()),
+            )
+            waiting = True
+        time.sleep(30)
 
 
 def _arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -269,6 +322,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # noqa: C901
         _say(
             'Calibration and movements can move both axes. Ensure the entire path is clear. '
             'Power the head separately before starting. This program does not control power. '
+            'Operations run from 18:00 until 08:00 Brussels time, then pause until 18:00. '
+            'An operation already in progress may finish after 08:00. '
             'This is a supervised test, not an unattended recovery system.',
         )
         try:
@@ -280,6 +335,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # noqa: C901
             _say('Test not started.')
             return 2
         try:
+            _wait_for_night()
             connection = PTHeadIPConnection(
                 ip=args.ip,
                 port=args.port,
@@ -288,21 +344,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # noqa: C901
             head = PTHead(connection, do_reset=True, has_slipring=not args.no_slipring)
             reinit = args.reinit_every or 'never'
             _say('Nagle: {}; re-init every {} moves.'.format(args.nagle, reinit))
+            _wait_for_night()
             _say('Initializing and calibrating PTU.')
             head.initialize()
             targets = ((args.pan_a, args.tilt_a), (args.pan_b, args.tilt_b))
             while True:
                 heading, elevation = targets[moves % 2]
                 if args.profile == 'measurement':
+                    _wait_for_night()
                     _say('Querying head voltage and temperatures before move {}.'.format(moves + 1))
                     _say('Head parameters: {}'.format(head.show_parameters()))
+                _wait_for_night()
                 _say('Move {}: heading={} elevation={}'.format(moves + 1, heading, elevation))
                 head.move_pos_deg(heading, elevation)
                 moves += 1
                 if args.reinit_every and moves % args.reinit_every == 0:
+                    _wait_for_night()
                     _say('Re-sending init/config commands (no axis reset).')
                     head.initialize()
                 if args.profile == 'measurement' and moves % args.positions_per_cycle == 0:
+                    _wait_for_night()
                     _say('Measurement cycle complete; parking the head.')
                     head.park()
                     _say('Head parked; next cycle will start after the interval.')
@@ -324,6 +385,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:  # noqa: C901
                 _say('Command with uncertain outcome: {}'.format(head.uncertain_command))
             connection = _diagnostics(args.ip, args.port, connection)
             return 1
+        except ScheduleError as exc:
+            LOG.exception('Cannot schedule PTU test')
+            _say('Cannot schedule PTU test: {}'.format(exc))
+            return 2
     except KeyboardInterrupt:
         _say('Interrupted. The PTU may still be moving; no halt or power-cycle was sent.')
         return 130

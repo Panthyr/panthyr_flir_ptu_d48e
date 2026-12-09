@@ -77,7 +77,18 @@ python -m panthyr_flir_ptu_d48e.endurance --ip 192.168.100.105
 ```
 
 The program shows its configuration and requires `START` before connecting,
-calibrating, or moving. By default, it calibrates a slipring-equipped head,
+calibrating, or moving. It runs only from **18:00 until 08:00 Europe/Brussels
+time**, including daylight-saving changes. When started during the day, it
+waits until 18:00 before connecting and calibrating. At 08:00 it allows the
+current operation (which may contain multiple PTU commands) to finish, then
+pauses until 18:00; pending initialization or parking is deferred. It does not
+halt, park automatically, disconnect, or power off during the pause. The head
+must remain powered and safe throughout, including while it resumes each night.
+Failure diagnostics remain available, including during the day.
+
+The BeagleBone must have the correct system clock and Europe/Brussels time-zone
+data installed. The program fails explicitly if the time zone is unavailable.
+By default, it calibrates a slipring-equipped head,
 then alternates heading/elevation targets `(-90, -60)` and `(90, 0)` degrees,
 waiting 60 seconds **after each completed move**. To select a different
 pattern or interval, for example:
